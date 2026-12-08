@@ -1,13 +1,17 @@
+import { supabase } from "./supabaseClient";
+
 export interface UserInfo {
+  id: string;
   name: string;
   email: string;
   picture: string;
 }
 
-// Thrown by ensureValidToken()/googleApiFetch() when no valid token could be
-// obtained without user interaction. Distinguishable via `instanceof` so
-// callers (API clients, mutation hooks, the global query cache) can route it
-// to the non-destructive "Renovar" prompt instead of a generic failure toast.
+// Thrown by ensureValidToken()/ensureValidSupabaseToken() (and the fetch
+// wrappers built on them) when no valid token could be obtained without user
+// interaction. Distinguishable via `instanceof` so callers (API clients,
+// mutation hooks, the global query cache) can route it to the
+// non-destructive "Renovar" prompt instead of a generic failure toast.
 export class GoogleAuthError extends Error {
   constructor(message = "Sua sessão com o Google expirou. Toque em Renovar para continuar.") {
     super(message);
@@ -15,37 +19,82 @@ export class GoogleAuthError extends Error {
   }
 }
 
-const STORAGE_KEY_TOKEN = "mb:auth:token";
-const STORAGE_KEY_EXPIRY = "mb:auth:expiry";
-const EXPIRY_BUFFER_MS = 30_000;
-const PROACTIVE_REFRESH_BEFORE_MS = 5 * 60 * 1000;
+const DRIVE_TOKEN_SESSION_KEY = "mb:auth:driveToken";
+// Tracks, per Supabase user id, whether we already have a Drive
+// provider_refresh_token persisted server-side — mirrors the conditional
+// `prompt=consent` rule in lealtek-api's old /api/auth/login: Google only
+// reliably re-issues a refresh_token when consent is re-prompted, so we only
+// force that prompt the first time, before we know we have one.
+const DRIVE_CONSENT_STORAGE_KEY = "lealtek:driveConsentGranted";
+const DRIVE_EXPIRY_BUFFER_MS = 30_000;
+const DRIVE_PROACTIVE_REFRESH_BEFORE_MS = 5 * 60 * 1000;
 // Backoff schedule for retrying a failed silent proactive refresh before
 // giving up and asking the user to re-authenticate interactively.
-const PROACTIVE_RETRY_DELAYS_MS = [30_000, 60_000, 120_000];
+const DRIVE_PROACTIVE_RETRY_DELAYS_MS = [30_000, 60_000, 120_000];
 
-// Talks to lealtek-api's Authorization Code + PKCE flow instead of Google
-// Identity Services directly. The token exchange and the refresh_token
-// itself live server-side (httpOnly cookie on the shared root domain) — this
-// class only ever holds the short-lived access_token, in memory + a
-// sessionStorage mirror, exactly as before.
+interface StoredDriveToken {
+  token: string;
+  expiresAt: number;
+}
+
+function userInfoFromSupabaseUser(user: {
+  id: string;
+  email?: string;
+  user_metadata?: Record<string, unknown>;
+}): UserInfo {
+  const meta = user.user_metadata ?? {};
+  return {
+    id: user.id,
+    name: (meta.full_name as string) ?? (meta.name as string) ?? user.email ?? "",
+    email: user.email ?? "",
+    picture: (meta.avatar_url as string) ?? (meta.picture as string) ?? "",
+  };
+}
+
+// Talks to Supabase Auth (GoTrue), the stack's native self-hosted identity
+// provider shared with agent-board/syncr/pokemon-world/dice-n-tales/home-stock.
+// GoTrue owns sign-in/sign-out and its own JWT renewal, but it never hands out
+// a long-lived Google access token by itself — the Drive access_token (needed
+// to call googleapis.com directly) is tracked separately here and refreshed
+// through lealtek-api's /api/auth/drive-access-token, which reads the
+// provider_refresh_token persisted at sign-in time via /api/auth/drive-token.
 export class GoogleAuthService {
   private apiBaseUrl: string;
-  private _refreshTimer: ReturnType<typeof setTimeout> | null = null;
-  private _proactiveRetryCount = 0;
   private _reauthRequiredHandler: ((required: boolean) => void) | null = null;
-  private _silentRefreshPromise: Promise<void> | null = null;
+  private _authStateHandlers: Array<(user: UserInfo | null) => void> = [];
+  private _currentUser: UserInfo | null = null;
+  private _sessionResolved = false;
 
-  // Primary storage: memory (never persisted, cleared on tab close)
-  private _accessToken: string | null = null;
-  private _expiresAt = 0;
+  private _driveAccessToken: string | null = null;
+  private _driveExpiresAt = 0;
+  private _driveRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private _driveRetryCount = 0;
+  private _inFlightDriveRefresh: Promise<string | null> | null = null;
 
   constructor(apiBaseUrl: string) {
     this.apiBaseUrl = apiBaseUrl;
-    this.consumeRedirectResult();
-    this.loadFromSession();
-    if (this.isAuthenticated()) {
-      this.scheduleProactiveRefresh();
-    }
+    this.loadDriveTokenFromSession();
+
+    supabase.auth.onAuthStateChange((event, session) => {
+      this._sessionResolved = true;
+      this._currentUser = session?.user ? userInfoFromSupabaseUser(session.user) : null;
+
+      if (event === "SIGNED_IN" && session?.provider_refresh_token) {
+        void this.persistDriveRefreshToken(
+          session.access_token,
+          session.provider_refresh_token,
+          session.user.id,
+        );
+      }
+      if (event === "SIGNED_OUT") {
+        this.clearDriveTokenState();
+        this._reauthRequiredHandler?.(false);
+      }
+
+      this._authStateHandlers.forEach((handler) => handler(this._currentUser));
+    });
+
+    if (this._driveAccessToken) this.scheduleProactiveDriveRefresh();
     // setTimeout is throttled/suspended for backgrounded tabs and sleeping
     // laptops, so the scheduled refresh above can simply never fire while
     // away. Re-check the moment the tab is usable again instead of waiting
@@ -56,58 +105,23 @@ export class GoogleAuthService {
     }
   }
 
+  // Fires once immediately with whatever session supabase-js already
+  // restored (or null) once that's resolved, and again on every future
+  // sign-in/out — lets callers mirror the Supabase session into app state
+  // without polling isAuthenticated().
+  onAuthStateChange(handler: (user: UserInfo | null) => void): void {
+    this._authStateHandlers.push(handler);
+    if (this._sessionResolved) handler(this._currentUser);
+  }
+
   isAuthenticated(): boolean {
-    if (this._accessToken && Date.now() < this._expiresAt - EXPIRY_BUFFER_MS) return true;
-    return this.loadFromSession();
-  }
-
-  getAccessToken(): string | null {
-    if (!this.isAuthenticated()) return null;
-    return this._accessToken;
-  }
-
-  async fetchUserInfo(): Promise<UserInfo | null> {
-    const token = this.getAccessToken();
-    if (!token) return null;
-    try {
-      const res = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) return null;
-      const data = await res.json();
-      return { name: data.name ?? "", email: data.email ?? "", picture: data.picture ?? "" };
-    } catch {
-      return null;
-    }
+    return this._currentUser !== null;
   }
 
   // Lets callers show a non-blocking "session expiring" prompt instead of a
   // hard sign-out when background silent refresh can't recover a token.
   onReauthRequiredChange(handler: (required: boolean) => void): void {
     this._reauthRequiredHandler = handler;
-  }
-
-  // Used by every API client before a request. Deliberately never falls
-  // back to an interactive signIn(): that would navigate the whole tab away
-  // from inside a background fetch/mutation with no user gesture behind it.
-  // Instead it makes one best-effort silent attempt and, if that fails,
-  // throws GoogleAuthError so the caller can surface the non-destructive
-  // reconnect prompt instead. Pass forceRefresh to bypass the local expiry
-  // cache when the server itself just rejected a token we believed was
-  // still valid.
-  async ensureValidToken(opts?: { forceRefresh?: boolean }): Promise<string> {
-    if (!opts?.forceRefresh && this.isAuthenticated()) return this.getAccessToken()!;
-    try {
-      await this.silentSignIn();
-    } catch {
-      this._reauthRequiredHandler?.(true);
-      throw new GoogleAuthError();
-    }
-    if (!this.isAuthenticated()) {
-      this._reauthRequiredHandler?.(true);
-      throw new GoogleAuthError();
-    }
-    return this.getAccessToken()!;
   }
 
   // Lets a request wrapper report a hard auth failure discovered mid-flight
@@ -117,154 +131,249 @@ export class GoogleAuthService {
     this._reauthRequiredHandler?.(true);
   }
 
-  // Interactive sign-in navigates the whole tab to lealtek-api's login
-  // endpoint (full-page redirect, not a popup) — more robust in installed
-  // PWAs and mobile browsers than window.open(), and it's what lets
-  // lealtek-api detect and block in-app browsers before ever reaching
-  // Google. Control returns to this app only when the browser lands back
-  // here with #access_token=... in the URL, picked up by
-  // consumeRedirectResult() on the next boot.
-  signIn(): void {
-    const returnTo = window.location.href;
-    window.location.href = `${this.apiBaseUrl}/api/auth/login?return_to=${encodeURIComponent(returnTo)}`;
-  }
-
-  // Background renewal: calls lealtek-api's /api/auth/refresh, which reads
-  // the httpOnly refresh_token cookie server-side. Never opens any UI —
-  // failure just rejects, same contract as before.
-  silentSignIn(): Promise<void> {
-    if (this._silentRefreshPromise) return this._silentRefreshPromise;
-    this._silentRefreshPromise = this.refreshFromServer().finally(() => {
-      this._silentRefreshPromise = null;
+  // Interactive sign-in: full-page redirect through Supabase Auth (GoTrue) to
+  // Google — same navigation shape as the old lealtek-api redirect (not a
+  // popup), more robust in installed PWAs and mobile browsers, and in-app
+  // browsers are still screened out before ever reaching this call (see
+  // isInAppBrowser). `prompt=consent` is only forced when we don't yet know
+  // we have a Drive provider_refresh_token persisted for this user.
+  async signIn(): Promise<void> {
+    const uid = this._currentUser?.id;
+    const needsConsent = !uid || !this.hasDriveConsentRecorded(uid);
+    await supabase.auth.signInWithOAuth({
+      provider: "google",
+      options: {
+        scopes: "https://www.googleapis.com/auth/drive.file openid email profile",
+        queryParams: {
+          access_type: "offline",
+          ...(needsConsent ? { prompt: "consent" } : {}),
+        },
+      },
     });
-    return this._silentRefreshPromise;
   }
 
   async signOut(): Promise<void> {
-    this.cancelProactiveRefresh();
+    this.cancelProactiveDriveRefresh();
+    this.clearDriveTokenState();
     this._reauthRequiredHandler?.(false);
-    this._accessToken = null;
-    this._expiresAt = 0;
-    try {
-      sessionStorage.removeItem(STORAGE_KEY_TOKEN);
-      sessionStorage.removeItem(STORAGE_KEY_EXPIRY);
-    } catch {
-      // ignore
+    await supabase.auth.signOut();
+  }
+
+  // Supabase session JWT — authenticates against lealtek-api routes that
+  // aren't talking to googleapis.com directly (e.g. /api/ai/*,
+  // /api/tools/*). GoTrue's own client renews this automatically in the
+  // background; forceRefresh only matters when the server just rejected a
+  // token we believed was still valid.
+  async ensureValidSupabaseToken(opts?: { forceRefresh?: boolean }): Promise<string> {
+    if (opts?.forceRefresh) {
+      const { data, error } = await supabase.auth.refreshSession();
+      if (error || !data.session) {
+        this._reauthRequiredHandler?.(true);
+        throw new GoogleAuthError();
+      }
+      return data.session.access_token;
     }
-    // Best-effort: local state is already cleared regardless of whether the
-    // network call succeeds.
-    await fetch(`${this.apiBaseUrl}/api/auth/logout`, {
-      method: "POST",
-      credentials: "include",
-    }).catch(() => {});
+    const { data } = await supabase.auth.getSession();
+    if (!data.session) {
+      this._reauthRequiredHandler?.(true);
+      throw new GoogleAuthError();
+    }
+    return data.session.access_token;
   }
 
-  // Reads #access_token=...&expires_in=... left in the URL by
-  // lealtek-api's /api/auth/callback redirect, applies it, and strips the
-  // fragment so the token doesn't linger in the address bar/history.
-  private consumeRedirectResult(): void {
-    if (typeof window === "undefined" || !window.location.hash) return;
-    const params = new URLSearchParams(window.location.hash.slice(1));
-    const accessToken = params.get("access_token");
-    const expiresIn = params.get("expires_in");
-    if (!accessToken || !expiresIn) return;
-    this.setToken(accessToken, Number(expiresIn));
-    const url = new URL(window.location.href);
-    url.hash = "";
-    window.history.replaceState({}, "", url.toString());
+  // Google Drive access_token — used for direct googleapis.com calls
+  // (Sheets/Drive). Deliberately never falls back to an interactive
+  // signIn(): that would navigate the whole tab away from inside a
+  // background fetch/mutation with no user gesture behind it. Throws
+  // GoogleAuthError when no valid token could be obtained silently.
+  async ensureValidToken(opts?: { forceRefresh?: boolean }): Promise<string> {
+    const token = await this.ensureFreshDriveToken(opts);
+    if (!token) {
+      this._reauthRequiredHandler?.(true);
+      throw new GoogleAuthError();
+    }
+    return token;
   }
 
-  private setToken(token: string, expiresIn: number): void {
-    const expiresAt = Date.now() + expiresIn * 1000;
-    this._accessToken = token;
-    this._expiresAt = expiresAt;
+  private hasDriveConsentRecorded(uid: string): boolean {
     try {
-      sessionStorage.setItem(STORAGE_KEY_TOKEN, token);
-      sessionStorage.setItem(STORAGE_KEY_EXPIRY, String(expiresAt));
+      const raw = localStorage.getItem(DRIVE_CONSENT_STORAGE_KEY);
+      if (!raw) return false;
+      const map = JSON.parse(raw) as Record<string, boolean>;
+      return !!map[uid];
+    } catch {
+      return false;
+    }
+  }
+
+  private recordDriveConsent(uid: string): void {
+    try {
+      const raw = localStorage.getItem(DRIVE_CONSENT_STORAGE_KEY);
+      const map = raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+      map[uid] = true;
+      localStorage.setItem(DRIVE_CONSENT_STORAGE_KEY, JSON.stringify(map));
+    } catch {
+      // ignore — worst case, next sign-in forces prompt=consent again
+    }
+  }
+
+  // Sends the Google provider_refresh_token (only present right after an
+  // interactive sign-in with prompt=consent) to lealtek-api so it can mint
+  // Drive access tokens on our behalf later via /api/auth/drive-access-token.
+  private async persistDriveRefreshToken(
+    supabaseAccessToken: string,
+    providerRefreshToken: string,
+    uid: string,
+  ): Promise<void> {
+    try {
+      const res = await fetch(`${this.apiBaseUrl}/api/auth/drive-token`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${supabaseAccessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ refresh_token: providerRefreshToken }),
+      });
+      if (res.ok) this.recordDriveConsent(uid);
+    } catch {
+      // best-effort — recordDriveConsent didn't run, so the next sign-in
+      // will force prompt=consent again and get another chance to persist it
+    }
+  }
+
+  private async fetchDriveAccessToken(): Promise<{
+    access_token: string;
+    expires_in: number;
+  } | null> {
+    const { data } = await supabase.auth.getSession();
+    const supabaseToken = data.session?.access_token;
+    if (!supabaseToken) return null;
+    try {
+      const res = await fetch(`${this.apiBaseUrl}/api/auth/drive-access-token`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${supabaseToken}` },
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as { access_token: string; expires_in: number };
+    } catch {
+      return null;
+    }
+  }
+
+  private async ensureFreshDriveToken(opts?: { forceRefresh?: boolean }): Promise<string | null> {
+    if (this._inFlightDriveRefresh) return this._inFlightDriveRefresh;
+
+    if (!opts?.forceRefresh) {
+      const cached = this.getCachedDriveToken();
+      if (cached) return cached;
+    }
+
+    this._inFlightDriveRefresh = this.fetchDriveAccessToken()
+      .then((result) => {
+        if (!result) return null;
+        this.setDriveToken(result.access_token, result.expires_in);
+        return result.access_token;
+      })
+      .finally(() => {
+        this._inFlightDriveRefresh = null;
+      });
+    return this._inFlightDriveRefresh;
+  }
+
+  private getCachedDriveToken(): string | null {
+    if (this._driveAccessToken && Date.now() < this._driveExpiresAt - DRIVE_EXPIRY_BUFFER_MS) {
+      return this._driveAccessToken;
+    }
+    return this.loadDriveTokenFromSession() ? this._driveAccessToken : null;
+  }
+
+  private setDriveToken(token: string, expiresIn: number): void {
+    const expiresAt = Date.now() + expiresIn * 1000;
+    this._driveAccessToken = token;
+    this._driveExpiresAt = expiresAt;
+    try {
+      sessionStorage.setItem(DRIVE_TOKEN_SESSION_KEY, JSON.stringify({ token, expiresAt }));
     } catch {
       // sessionStorage unavailable (private mode) — token stays in memory
     }
-    this._proactiveRetryCount = 0;
+    this._driveRetryCount = 0;
     this._reauthRequiredHandler?.(false);
-    this.scheduleProactiveRefresh();
+    this.scheduleProactiveDriveRefresh();
   }
 
-  private async refreshFromServer(): Promise<void> {
-    const res = await fetch(`${this.apiBaseUrl}/api/auth/refresh`, {
-      method: "POST",
-      credentials: "include",
-    });
-    if (!res.ok) throw new Error(`refresh_failed_${res.status}`);
-
-    const data = (await res.json()) as { access_token?: string; expires_in?: number };
-    if (!data.access_token || !data.expires_in) throw new Error("refresh_failed_invalid_response");
-
-    this.setToken(data.access_token, data.expires_in);
-  }
-
-  private loadFromSession(): boolean {
+  private loadDriveTokenFromSession(): boolean {
     try {
-      const token = sessionStorage.getItem(STORAGE_KEY_TOKEN);
-      const expiresAt = Number(sessionStorage.getItem(STORAGE_KEY_EXPIRY) ?? "0");
-      if (token && Date.now() < expiresAt - EXPIRY_BUFFER_MS) {
-        this._accessToken = token;
-        this._expiresAt = expiresAt;
-        return true;
-      }
+      const raw = sessionStorage.getItem(DRIVE_TOKEN_SESSION_KEY);
+      if (!raw) return false;
+      const stored = JSON.parse(raw) as StoredDriveToken;
+      if (Date.now() >= stored.expiresAt - DRIVE_EXPIRY_BUFFER_MS) return false;
+      this._driveAccessToken = stored.token;
+      this._driveExpiresAt = stored.expiresAt;
+      return true;
     } catch {
-      // sessionStorage unavailable
+      return false;
     }
-    return false;
   }
 
-  private scheduleProactiveRefresh(): void {
-    this.cancelProactiveRefresh();
-    this._proactiveRetryCount = 0;
-    const msUntilRefresh = this._expiresAt - Date.now() - PROACTIVE_REFRESH_BEFORE_MS;
+  private clearDriveTokenState(): void {
+    this.cancelProactiveDriveRefresh();
+    this._driveAccessToken = null;
+    this._driveExpiresAt = 0;
+    this._inFlightDriveRefresh = null;
+    try {
+      sessionStorage.removeItem(DRIVE_TOKEN_SESSION_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
+  private scheduleProactiveDriveRefresh(): void {
+    this.cancelProactiveDriveRefresh();
+    this._driveRetryCount = 0;
+    const msUntilRefresh = this._driveExpiresAt - Date.now() - DRIVE_PROACTIVE_REFRESH_BEFORE_MS;
     if (msUntilRefresh > 0) {
-      this._refreshTimer = setTimeout(() => this.attemptProactiveRefresh(), msUntilRefresh);
+      this._driveRefreshTimer = setTimeout(() => this.attemptProactiveDriveRefresh(), msUntilRefresh);
     }
   }
 
-  // Background renewal must stay silent — signIn() now navigates the whole
-  // tab away, which would be a jarring "flash" if triggered automatically
-  // every ~55 min. On failure, retry a few times with backoff before asking
-  // for interaction; the refresh_token cookie is generally reliable, but
-  // still worth more than one attempt against transient network errors.
-  private attemptProactiveRefresh(): void {
-    this.silentSignIn().catch(() => {
-      const delay = PROACTIVE_RETRY_DELAYS_MS[this._proactiveRetryCount];
-      if (delay !== undefined && Date.now() + delay < this._expiresAt) {
-        this._proactiveRetryCount += 1;
-        this._refreshTimer = setTimeout(() => this.attemptProactiveRefresh(), delay);
+  // Background renewal must stay silent — signIn() navigates the whole tab
+  // away, which would be a jarring "flash" if triggered automatically every
+  // ~55 min. On failure, retry a few times with backoff before asking for
+  // interaction.
+  private attemptProactiveDriveRefresh(): void {
+    this.ensureFreshDriveToken({ forceRefresh: true }).then((token) => {
+      if (token) return;
+      const delay = DRIVE_PROACTIVE_RETRY_DELAYS_MS[this._driveRetryCount];
+      if (delay !== undefined) {
+        this._driveRetryCount += 1;
+        this._driveRefreshTimer = setTimeout(() => this.attemptProactiveDriveRefresh(), delay);
         return;
       }
-      this._proactiveRetryCount = 0;
+      this._driveRetryCount = 0;
       this._reauthRequiredHandler?.(true);
     });
   }
 
-  // Runs on visibilitychange/focus. If the token is still locally valid, this
-  // just re-arms the timer against the real remaining time (a suspended tab
-  // can leave the old setTimeout wildly late). If it already expired outright
-  // while we were away, recover immediately instead of waiting for the next
-  // API call to hit a dead token. Only bothers retrying if this tab had a
-  // token at some point — no point silently refreshing for a visitor who
-  // never signed in here.
+  // Runs on visibilitychange/focus. If the Drive token is still locally
+  // valid, this just re-arms the timer against the real remaining time (a
+  // suspended tab can leave the old setTimeout wildly late). If it already
+  // expired outright while we were away, recover immediately. Only bothers
+  // retrying for a signed-in user — no point silently refreshing for a
+  // visitor on the login screen.
   private revalidateOnResume(): void {
-    if (document.visibilityState === "hidden") return;
-    if (this._expiresAt === 0) return;
-    if (this.isAuthenticated()) {
-      this.scheduleProactiveRefresh();
+    if (typeof document === "undefined" || document.visibilityState === "hidden") return;
+    if (!this._currentUser) return;
+    if (this.getCachedDriveToken()) {
+      this.scheduleProactiveDriveRefresh();
     } else {
-      this.attemptProactiveRefresh();
+      this.attemptProactiveDriveRefresh();
     }
   }
 
-  private cancelProactiveRefresh(): void {
-    if (this._refreshTimer !== null) {
-      clearTimeout(this._refreshTimer);
-      this._refreshTimer = null;
+  private cancelProactiveDriveRefresh(): void {
+    if (this._driveRefreshTimer !== null) {
+      clearTimeout(this._driveRefreshTimer);
+      this._driveRefreshTimer = null;
     }
   }
 }

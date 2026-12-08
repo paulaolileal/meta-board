@@ -25,12 +25,12 @@ export function SpreadsheetSetupPage() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!user?.email) return;
-    findOrCreate(user.email);
+    if (!user) return;
+    findOrCreate(user);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function findOrCreate(email: string) {
+  async function findOrCreate(currentUser: { id: string; email: string }) {
     setError(null);
     try {
       const existing = await driveApiClient.findSpreadsheet(SPREADSHEET_NAME);
@@ -47,7 +47,7 @@ export function SpreadsheetSetupPage() {
 
       initProvider(spreadsheetId);
       await getSheetProvider().initializeSpreadsheet?.();
-      setSpreadsheetId(email, spreadsheetId);
+      setSpreadsheetId(currentUser, spreadsheetId);
       queryClient.clear();
       navigate("/boards");
     } catch (e) {
@@ -92,7 +92,7 @@ export function SpreadsheetSetupPage() {
             </div>
             <h2 className="text-lg font-semibold mb-2">Não foi possível conectar</h2>
             <p className="text-sm text-muted-foreground mb-6">{error}</p>
-            <Button onClick={() => user?.email && findOrCreate(user.email)} className="gap-2">
+            <Button onClick={() => user && findOrCreate(user)} className="gap-2">
               <Loader2 className="h-4 w-4" />
               Tentar novamente
             </Button>

@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Migrated Google authentication from the `lealtek-api` Authorization Code +
+  PKCE flow to Supabase Auth (GoTrue), the self-hosted stack's native identity
+  provider shared with agent-board/syncr/pokemon-world/dice-n-tales/home-stock
+  — replicating the pattern validated in Sheet Budget's pilot migration.
+  `GoogleAuthService.signIn()` now calls
+  `supabase.auth.signInWithOAuth({ provider: "google", ... })` (full-page
+  redirect, `prompt=consent` only forced the first time a user's Drive
+  `provider_refresh_token` isn't known to be persisted yet). The Google Drive
+  access_token used for direct Sheets/Drive REST calls is tracked separately
+  from the Supabase session and obtained via `lealtek-api`'s new
+  `POST /api/auth/drive-token`/`POST /api/auth/drive-access-token` routes
+  instead of the old `/api/auth/refresh`. `UserInfo` now carries the Supabase
+  `id` (uuid); `spreadsheetStore.ts` resolves a user's spreadsheet id by that
+  uuid first, falling back to the legacy email-keyed entry
+  (`resolveSpreadsheetId()`). `OpenAiClient.ts`/`LinkPreviewClient.ts` (which
+  call `lealtek-api` routes unrelated to Google) now authenticate with the
+  Supabase session JWT via a new `lealtekApiFetch` wrapper, kept separate
+  from the Drive-token `googleApiFetch` wrapper — see
+  `docs/ai-knowledge/authentication.md`.
+
+### Removed
+
+- The old `lealtek-api` login/callback/refresh/logout flow
+  (`/api/auth/login`, `/api/auth/callback`, `/api/auth/refresh`,
+  `/api/auth/logout`) is no longer used by this app.
+
 ### Added
 
 - [TESTE E2E] Marcador de main para forçar conflito em release_to_main.

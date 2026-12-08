@@ -4,7 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { initProvider, getSheetProvider } from "@/shared/providers/providerFactory";
 import { useAuthStore } from "@/store/authStore";
-import { useSpreadsheetStore } from "@/store/spreadsheetStore";
+import { resolveSpreadsheetId, useSpreadsheetStore } from "@/store/spreadsheetStore";
 import { useBoardStore } from "@/modules/board/store";
 import type { BoardConfig } from "@/modules/project/domain/types";
 import { BoardPickerDialog } from "@/modules/board/ui/BoardPickerDialog";
@@ -25,7 +25,7 @@ export function PendingImportGate() {
   const queryClient = useQueryClient();
   const upsertPendingItem = useBoardStore((s) => s.upsertPendingItem);
   const user = useAuthStore((s) => s.user);
-  const getSpreadsheetId = useSpreadsheetStore((s) => s.getSpreadsheetId);
+  const spreadsheetState = useSpreadsheetStore((s) => s);
 
   const [open, setOpen] = useState(false);
   const [boards, setBoards] = useState<BoardConfig[] | null>(null);
@@ -45,7 +45,7 @@ export function PendingImportGate() {
   useEffect(() => {
     if (!open) return;
 
-    const spreadsheetId = user?.email ? getSpreadsheetId(user.email) : undefined;
+    const spreadsheetId = user ? resolveSpreadsheetId(spreadsheetState, user) : undefined;
     if (!spreadsheetId) {
       // App isn't set up yet (login/spreadsheet setup pending) — nothing to pick from.
       setOpen(false);

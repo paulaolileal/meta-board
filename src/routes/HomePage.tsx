@@ -11,25 +11,25 @@ import { useAuthStore } from "@/store/authStore";
 export function HomePage() {
   const navigate = useNavigate();
   const isInitializing = useAuthStore((s) => s.isInitializing);
+  const user = useAuthStore((s) => s.user);
   const [isSigningIn, setIsSigningIn] = useState(false);
-  const isAuthenticated = googleAuthService.isAuthenticated();
 
   useEffect(() => {
-    if (!isInitializing && isAuthenticated) {
+    if (!isInitializing && user) {
       navigate("/boards", { replace: true });
     }
-  }, [isInitializing, isAuthenticated, navigate]);
+  }, [isInitializing, user, navigate]);
 
   function handleSignIn() {
-    // signIn() navigates the whole tab away to lealtek-api's login endpoint
-    // — there's nothing to await here, the profile gets hydrated by
+    // signIn() navigates the whole tab away to Supabase Auth's Google OAuth
+    // endpoint — there's nothing to await here, the profile gets hydrated by
     // useAuthSync (App.tsx) once the browser lands back on this app.
     setIsSigningIn(true);
-    googleAuthService.signIn();
+    void googleAuthService.signIn();
   }
 
   if (isInitializing) return null;
-  if (isAuthenticated) return null;
+  if (user) return null;
 
   return <LoginPage onSignIn={handleSignIn} isSigningIn={isSigningIn} />;
 }

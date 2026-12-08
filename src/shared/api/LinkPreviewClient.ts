@@ -1,5 +1,5 @@
 import { googleAuthService } from "@/shared/providers/providerFactory";
-import { googleApiFetch } from "@/shared/api/googleApiFetch";
+import { lealtekApiFetch } from "@/shared/api/lealtekApiFetch";
 import { LEALTEK_API_URL } from "@/shared/config";
 
 interface LinkPreviewResult {
@@ -10,7 +10,7 @@ interface LinkPreviewResult {
 const previewCache = new Map<string, Promise<LinkPreviewResult>>();
 
 async function fetchLinkPreview(url: string): Promise<LinkPreviewResult> {
-  const response = await googleApiFetch(
+  const response = await lealtekApiFetch(
     googleAuthService,
     `${LEALTEK_API_URL}/api/tools/link-preview?url=${encodeURIComponent(url)}`,
   );
