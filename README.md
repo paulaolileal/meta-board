@@ -148,7 +148,7 @@ Links compartilhados pelo Android (Web Share Target) caem numa fila de pendentes
 
 Cards criados por esse fluxo ficam marcados com um badge "Automático" até serem revisados — ver
 "Drawer de Card" abaixo. Detalhes de implementação do protocolo app↔extensão e das heurísticas de
-scraping por tipo de conteúdo ficam em `docs/extension-scraping.md`.
+scraping por tipo de conteúdo ficam em `docs/ai-knowledge/extension-scraping.md`.
 
 ### Drawer de Card
 
