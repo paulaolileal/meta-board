@@ -1,4 +1,7 @@
-import { GoogleAuthError, type GoogleAuthService } from "@/shared/auth/GoogleAuthService";
+// Keep GoogleAuthService type-only here: its runtime module pulls in the
+// Vite-only Supabase client, which crashes the Node-based mcp-server.
+import { GoogleAuthError } from "@/shared/auth/GoogleAuthError";
+import type { GoogleAuthService } from "@/shared/auth/GoogleAuthService";
 
 /**
  * fetch() wrapper shared by every API client that needs a Google access

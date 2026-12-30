@@ -1,22 +1,13 @@
+import { GoogleAuthError } from "./GoogleAuthError";
 import { supabase } from "./supabaseClient";
+
+export { GoogleAuthError };
 
 export interface UserInfo {
   id: string;
   name: string;
   email: string;
   picture: string;
-}
-
-// Thrown by ensureValidToken()/ensureValidSupabaseToken() (and the fetch
-// wrappers built on them) when no valid token could be obtained without user
-// interaction. Distinguishable via `instanceof` so callers (API clients,
-// mutation hooks, the global query cache) can route it to the
-// non-destructive "Renovar" prompt instead of a generic failure toast.
-export class GoogleAuthError extends Error {
-  constructor(message = "Sua sessão com o Google expirou. Toque em Renovar para continuar.") {
-    super(message);
-    this.name = "GoogleAuthError";
-  }
 }
 
 const DRIVE_TOKEN_SESSION_KEY = "mb:auth:driveToken";

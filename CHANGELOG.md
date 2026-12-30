@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `mcp-server` no longer crashes on startup (and passes its typecheck again):
+  `GoogleAuthError` moved to its own module so the shared Sheets provider no
+  longer loads the Vite-only Supabase client under Node.
+
+## [2026-12-30]
+
 ### Changed
 
 - Migrated Google authentication from the `lealtek-api` Authorization Code +
