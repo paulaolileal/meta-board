@@ -1,0 +1,13 @@
+[tools]
+# Vite 8 requires >= 22.12 and supabase-js / google-auth-library require >= 22.
+# npm (the package manager, see the lockfiles) ships with Node.
+node = "22"
+
+[tasks.bootstrap]
+description = "Install app and MCP server dependencies, then verify the project builds"
+run = [
+  "npm ci",
+  "npm ci --prefix mcp-server",
+  "npm run build",
+  "npm run typecheck --prefix mcp-server",
+]

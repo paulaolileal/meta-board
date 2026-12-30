@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `mise.toml` declaring the development environment (Node 22) and a
+  `bootstrap` task that installs dependencies, builds the app and type-checks
+  the MCP server.
+
 ### Fixed
 
 - `mcp-server` no longer crashes on startup (and passes its typecheck again):

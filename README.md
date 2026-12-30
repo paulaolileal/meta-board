@@ -351,6 +351,8 @@ npm install
 npm run dev        # http://localhost:8080
 ```
 
+Com o [mise](https://mise.jdx.dev), `mise bootstrap` instala o Node 22 e as dependências do app e do `mcp-server`, e verifica o build e o typecheck (ver `mise.toml`).
+
 ### Scripts disponíveis
 
 ```bash
